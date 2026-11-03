@@ -43,6 +43,7 @@ SHEET_RAW_PASTE = "Monthly Raw Paste"
 SHEET_STATUS_OVERVIEW = "Status Overview"
 SHEET_KICK_LOG = "Kick Log"
 SHEET_SETTINGS = "Settings"
+SHEET_RUN_HISTORY = "Run History"  # optional: create an empty tab with this name
 
 LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
 LOG_CHANNEL_ID = int(LOG_CHANNEL_ID) if LOG_CHANNEL_ID else None
@@ -120,7 +121,9 @@ def parse_lots(value):
     return float(text)
 
 
-async def run_kick_check(triggered_by: str = "scheduled"):
+async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
+    # dry_run=None -> follow DRY_RUN from .env; True forces a preview for this run only.
+    dry = DRY_RUN if dry_run is None else (dry_run or DRY_RUN)
     guild = bot.get_guild(GUILD_ID)
     if guild is None:
         logger.error("Guild not found. Check GUILD_ID.")
@@ -154,7 +157,8 @@ async def run_kick_check(triggered_by: str = "scheduled"):
         prev_status = str(row.get("Status", "")).strip()
         if did and cycle_start_str and prev_status in (
             "OK", "Not due yet", "ANOMALY - volume decreased, check CSV data",
-            "Demoted", "Already demoted", "Would demote (dry run)",
+            "Demoted", "Already demoted", "Would demote (dry run)", "Free pass",
+            "Error - check this user_id in Monthly Raw Paste",
         ):
             parsed = parse_date(cycle_start_str)
             if parsed:
@@ -172,19 +176,44 @@ async def run_kick_check(triggered_by: str = "scheduled"):
             except (ValueError, TypeError):
                 pass
 
+    # Optional free-pass window (Settings tab: "Free Pass Start" / "Free Pass End").
+    # Any member whose monthly check falls due INSIDE this window is not judged.
+    free_start = free_end = None
+    for row in settings_records:
+        name = str(row.get("Setting", "")).strip()
+        if name == "Free Pass Start":
+            free_start = parse_date(str(row.get("Value", "")).strip())
+        elif name == "Free Pass End":
+            free_end = parse_date(str(row.get("Value", "")).strip())
+    if (free_start is None) != (free_end is None) or (free_start and free_end and free_start > free_end):
+        logger.warning("Free Pass Start/End incomplete or invalid - free pass ignored")
+        free_start = free_end = None
+
+    # Read the CSV paste. Rows we cannot trust are remembered by user_id so those
+    # members are flagged and skipped (never silently treated as 0 lots):
+    #  - unreadable volume (text, stray symbols, comma decimals)
+    #  - the same user_id on more than one row (which row is right?)
     volume_by_user_id = {}
+    bad_volume_ids = set()
+    duplicate_ids = set()
     for row in raw_records:
         uid = str(row.get("user_id", "")).strip().lower()
-        if uid:
-            try:
-                volume_by_user_id[uid] = float(row.get("volume", 0) or 0)
-            except ValueError:
-                pass
+        if not uid:
+            continue
+        try:
+            vol = float(row.get("volume", 0) or 0)
+        except (ValueError, TypeError):
+            bad_volume_ids.add(uid)
+            continue
+        if uid in volume_by_user_id:
+            duplicate_ids.add(uid)
+        volume_by_user_id[uid] = vol
 
     today = datetime.now(timezone.utc).date()
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    results = {"kicked": [], "ok": [], "not_due": [], "skipped_not_found": [], "errors": []}
+    results = {"kicked": [], "ok": [], "free_pass": [], "not_due": [], "skipped_not_found": [], "errors": []}
+    history_meta = {}  # discord_id -> (broker_id, judged cycle start, judged baseline)
     status_rows = []  # rows to write to Status Overview (overwrites each run)
 
     for row in mapping_records:
@@ -236,12 +265,27 @@ async def run_kick_check(triggered_by: str = "scheduled"):
             status_rows.append([discord_id_raw, username, "", "", "", "", "", "", "Error - invalid restart date", now_str])
             continue
 
+        if broker_id.lower() in bad_volume_ids or broker_id.lower() in duplicate_ids:
+            reason = ("volume is not a readable number" if broker_id.lower() in bad_volume_ids
+                      else "user_id appears on more than one row")
+            results["errors"].append(
+                f"{username or discord_id_raw}: CSV problem for '{broker_id}' ({reason}) - skipped"
+            )
+            # Keep the member's stored cycle intact so the next (clean) run continues
+            # from the same baseline instead of restarting from the join date.
+            prev = previous_cycle_by_discord_id.get(discord_id_raw)
+            status_rows.append([
+                discord_id_raw, username,
+                str(prev[0]) if prev else "", prev[1] if prev else "",
+                "", "", "", "", "Error - check this user_id in Monthly Raw Paste", now_str
+            ])
+            continue
+
         current_volume = volume_by_user_id.get(broker_id.lower())
         if current_volume is None:
-            # Not in the CSV at all = this person has never traded. Treat as 0 lots so
-            # the normal cycle rules apply (Not due yet -> demoted once a month passes).
-            # If they had volume on record before, the anomaly check below flags it
-            # instead (a vanished row usually means an incomplete CSV paste).
+            # Not in the CSV at all = never traded. Treat as 0 lots so the normal cycle
+            # rules apply. If they had volume on record before, the anomaly check below
+            # flags it instead (a vanished row usually means an incomplete CSV paste).
             current_volume = 0.0
 
         # Cycle baseline: use the last confirmed baseline from the previous run if we
@@ -259,6 +303,8 @@ async def run_kick_check(triggered_by: str = "scheduled"):
         # cycle start equals the restart date, so the condition is no longer true.
         if restart_date is not None and cycle_start_date < restart_date:
             cycle_start_date, cycle_start_volume = restart_date, current_volume
+
+        history_meta[discord_id_raw] = (broker_id, cycle_start_date, cycle_start_volume)
 
         # Anomaly check: cumulative volume should never go DOWN. If it did, the
         # CSV pasted this run is likely stale, filtered, or otherwise wrong - skip
@@ -282,18 +328,33 @@ async def run_kick_check(triggered_by: str = "scheduled"):
             results["not_due"].append(username or discord_id_raw)
             status_rows.append([
                 discord_id_raw, username, str(cycle_start_date), cycle_start_volume,
-                current_volume, current_volume - cycle_start_volume, elapsed, required,
+                current_volume, round(current_volume - cycle_start_volume, 4), elapsed, required,
                 "Not due yet", now_str
             ])
             continue
 
-        volume_this_cycle = current_volume - cycle_start_volume
+        volume_this_cycle = round(current_volume - cycle_start_volume, 4)
+
+        # Free pass: if this member's first due date (cycle start + 1 month) falls inside
+        # the free-pass window, nobody is judged for it. The cycle rolls forward
+        # (anchored to their own date) and the baseline resets to current volume, so
+        # lots from the free-pass period do not count toward the next cycle.
+        if free_start and free_start <= cycle_start_date + relativedelta(months=1) <= free_end:
+            results["free_pass"].append(username or discord_id_raw)
+            status_rows.append([
+                discord_id_raw, username, str(cycle_start_date + relativedelta(months=elapsed)),
+                current_volume, current_volume, volume_this_cycle, elapsed, required,
+                "Free pass", now_str
+            ])
+            continue
 
         if volume_this_cycle >= required:
             results["ok"].append(username or discord_id_raw)
-            # Roll the cycle forward: new baseline is (old start + elapsed months) and
-            # (current volume) - so future checks measure fresh volume, no carryover
-            # of any surplus lots into the next period.
+            # Roll the cycle forward on the member's own fixed anchor date (start date +
+            # whole months), with the current volume as the new baseline.
+            # NOTE: if this check runs several days after the due date, lots traded in
+            # that gap are already inside the baseline and are not counted in the next
+            # cycle. Running close to the due date keeps that gap small.
             new_cycle_start_date = cycle_start_date + relativedelta(months=elapsed)
             status_rows.append([
                 discord_id_raw, username, str(new_cycle_start_date), current_volume,
@@ -341,7 +402,7 @@ async def run_kick_check(triggered_by: str = "scheduled"):
             ])
             continue
 
-        if DRY_RUN:
+        if dry:
             logger.info(
                 f"[DRY RUN] Would demote {member or discord_id_raw} from '{ELITE_ROLE_NAME}' "
                 f"to '{DEMOTE_TO_ROLE_NAME}' "
@@ -400,14 +461,51 @@ async def run_kick_check(triggered_by: str = "scheduled"):
         header = [
             "Discord ID", "Discord Username", "Cycle Start Date", "Cycle Start Volume",
             "Current Volume", "Volume This Cycle", "Months Elapsed", "Lots Required",
-            "Status", "Last Checked"
+            "Status", "Last Checked", "Next Due Date"
         ]
+        # Next Due Date = cycle start + 1 month, for members still on an active cycle.
+        with_due = []
+        for r in status_rows:
+            nd = ""
+            if r[8] in ("OK", "Not due yet", "Free pass"):
+                start = parse_date(str(r[2]))
+                if start:
+                    nd = str(start + relativedelta(months=1))
+            with_due.append(list(r) + [nd])
         status_ws.clear()
-        status_ws.update([header] + status_rows, value_input_option="USER_ENTERED")
+        status_ws.update([header] + with_due, value_input_option="USER_ENTERED")
     except Exception as e:
         results["errors"].append(f"Failed to update Status Overview: {e}")
 
-    await post_summary(results, triggered_by)
+    # Append-only audit trail (optional tab "Run History"): one row per member per
+    # run, never overwritten, so a disputed result can be traced afterwards.
+    try:
+        try:
+            history_ws = sh.worksheet(SHEET_RUN_HISTORY)
+        except Exception:
+            history_ws = None
+            logger.warning(f"Tab '{SHEET_RUN_HISTORY}' not found - skipping run history (create an empty tab to enable it)")
+        if history_ws is not None:
+            run_mode = "DRY RUN" if dry else "LIVE"
+            history_rows = []
+            for r in status_rows:
+                broker, j_start, j_base = history_meta.get(str(r[0]), ("", "", ""))
+                history_rows.append([
+                    now_str, run_mode, triggered_by, r[0], r[1], broker, r[4],
+                    str(j_start), j_base, r[5], r[7], r[6], r[8], r[2], r[3],
+                ])
+            if not history_ws.row_values(1):
+                history_ws.append_row([
+                    "Run Time", "Mode", "Triggered By", "Discord ID", "Discord Username",
+                    "Broker user_id", "CSV Volume", "Judged Cycle Start", "Judged Baseline",
+                    "Volume This Cycle", "Lots Required", "Months Elapsed", "Status",
+                    "New Cycle Start", "New Baseline",
+                ])
+            history_ws.append_rows(history_rows, value_input_option="USER_ENTERED")
+    except Exception as e:
+        results["errors"].append(f"Failed to write Run History: {e}")
+
+    await post_summary(results, triggered_by, dry)
 
     if results["errors"]:
         for err in results["errors"]:
@@ -425,18 +523,20 @@ async def run_kick_check(triggered_by: str = "scheduled"):
     return results
 
 
-async def post_summary(results, triggered_by):
+async def post_summary(results, triggered_by, dry=None):
     if not LOG_CHANNEL_ID:
         return
     channel = bot.get_channel(LOG_CHANNEL_ID)
     if channel is None:
         return
 
-    mode = "DRY RUN" if DRY_RUN else "LIVE"
+    mode = "DRY RUN" if (DRY_RUN if dry is None else dry) else "LIVE"
     lines = [f"**Volume check complete** ({mode}, triggered by: {triggered_by})"]
     lines.append(f"Demoted: {len(results.get('kicked', []))}")
     lines.append(f"OK: {len(results.get('ok', []))}")
     lines.append(f"Not due yet: {len(results.get('not_due', []))}")
+    if results.get("free_pass"):
+        lines.append(f"Free pass: {len(results['free_pass'])}")
     lines.append(f"Not found in server: {len(results.get('skipped_not_found', []))}")
     if results.get("errors"):
         lines.append(f"Errors: {len(results['errors'])}")
@@ -543,14 +643,19 @@ async def backfillroles(ctx, *, role_name: str = None):
 
 @bot.command(name="checkvolumes")
 @commands.has_permissions(manage_roles=True)
-async def checkvolumes(ctx):
-    await ctx.send(f"Running volume check now... ({'DRY RUN' if DRY_RUN else 'LIVE'})")
-    results = await run_kick_check(triggered_by=f"manual by {ctx.author}")
+async def checkvolumes(ctx, option: str = ""):
+    # "!checkvolumes dry" (or "preview") = preview only for this run: nobody's role is
+    # changed, whatever DRY_RUN says in .env. Plain "!checkvolumes" follows .env.
+    preview = option.strip().lower() in ("dry", "preview")
+    is_dry = preview or DRY_RUN
+    await ctx.send(f"Running volume check now... ({'DRY RUN' if is_dry else 'LIVE'})")
+    results = await run_kick_check(triggered_by=f"manual by {ctx.author}", dry_run=preview)
     if "error" in results:
         await ctx.send(f"Error: {results['error']}")
         return
     await ctx.send(
         f"Done. Demoted: {len(results['kicked'])}, OK: {len(results['ok'])}, "
+        f"Free pass: {len(results['free_pass'])}, "
         f"Not due: {len(results['not_due'])}, Not found: {len(results['skipped_not_found'])}, "
         f"Errors: {len(results['errors'])}"
     )
