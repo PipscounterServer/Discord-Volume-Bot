@@ -44,6 +44,7 @@ SHEET_STATUS_OVERVIEW = "Status Overview"
 SHEET_KICK_LOG = "Kick Log"
 SHEET_SETTINGS = "Settings"
 SHEET_RUN_HISTORY = "Run History"  # optional: create an empty tab with this name
+SHEET_DRY_RUN_PREVIEW = "Dry Run Preview"  # created by the bot; overwritten by every dry run
 
 LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
 LOG_CHANNEL_ID = int(LOG_CHANNEL_ID) if LOG_CHANNEL_ID else None
@@ -87,12 +88,30 @@ def parse_date(value):
     return None
 
 
-def months_elapsed(start_date, today):
-    """Number of full calendar months between start_date and today."""
+def anchor_day_for(cycle_start, own_date):
+    """The day of the month a member's cycle belongs on. own_date is their Join
+    Date, or their Restart Date if that is later. Only differs from the stored
+    cycle start when a shorter month pulled it back (31st -> 30th or 28th)."""
+    if 28 <= cycle_start.day < own_date.day:
+        return own_date.day
+    return cycle_start.day
+
+
+def add_months(start_date, months, anchor_day):
+    """start_date + whole months, on anchor_day (or the last day of a shorter month)."""
+    # relativedelta(day=31) means "the 31st, or the month's last day if there isn't one"
+    return start_date + relativedelta(months=months, day=anchor_day)
+
+
+def months_elapsed(start_date, today, anchor_day):
+    """Number of full monthly cycles between start_date and today."""
     if today < start_date:
         return 0
     delta = relativedelta(today, start_date)
-    return delta.years * 12 + delta.months
+    months = delta.years * 12 + delta.months
+    if months and add_months(start_date, months, anchor_day) > today:
+        months -= 1
+    return months
 
 
 def read_records_lenient(ws):
@@ -213,6 +232,7 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     results = {"kicked": [], "ok": [], "free_pass": [], "not_due": [], "skipped_not_found": [], "errors": []}
+    anchor_days = {}  # discord_id -> day of the month their cycle belongs on
     history_meta = {}  # discord_id -> (broker_id, judged cycle start, judged baseline)
     status_rows = []  # rows to write to Status Overview (overwrites each run)
 
@@ -321,7 +341,9 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
             ])
             continue
 
-        elapsed = months_elapsed(cycle_start_date, today)
+        anchor_day = anchor_day_for(cycle_start_date, max(join_date, restart_date or join_date))
+        anchor_days[discord_id_raw] = anchor_day
+        elapsed = months_elapsed(cycle_start_date, today, anchor_day)
         required = member_min
 
         if elapsed < 1:
@@ -339,10 +361,10 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
         # the free-pass window, nobody is judged for it. The cycle rolls forward
         # (anchored to their own date) and the baseline resets to current volume, so
         # lots from the free-pass period do not count toward the next cycle.
-        if free_start and free_start <= cycle_start_date + relativedelta(months=1) <= free_end:
+        if free_start and free_start <= add_months(cycle_start_date, 1, anchor_day) <= free_end:
             results["free_pass"].append(username or discord_id_raw)
             status_rows.append([
-                discord_id_raw, username, str(cycle_start_date + relativedelta(months=elapsed)),
+                discord_id_raw, username, str(add_months(cycle_start_date, elapsed, anchor_day)),
                 current_volume, current_volume, volume_this_cycle, elapsed, required,
                 "Free pass", now_str
             ])
@@ -355,7 +377,7 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
             # NOTE: if this check runs several days after the due date, lots traded in
             # that gap are already inside the baseline and are not counted in the next
             # cycle. Running close to the due date keeps that gap small.
-            new_cycle_start_date = cycle_start_date + relativedelta(months=elapsed)
+            new_cycle_start_date = add_months(cycle_start_date, elapsed, anchor_day)
             status_rows.append([
                 discord_id_raw, username, str(new_cycle_start_date), current_volume,
                 current_volume, volume_this_cycle, elapsed, required,
@@ -453,10 +475,12 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
         except Exception as e:
             results["errors"].append(f"Role change failed for {member}: {e}")
 
-    # Rewrite Status Overview fully each run (simple, avoids stale rows), including
-    # during dry runs so you can preview what would happen. Written as ONE batched
-    # write instead of one API call per row, to avoid hitting Google's per-minute
-    # write quota on servers with many members.
+    # Rewrite the result tab fully each run (simple, avoids stale rows). A live run
+    # writes Status Overview, which is the bot's memory of every cycle. A dry run must
+    # never touch that memory, so it writes the Dry Run Preview tab instead. Written as
+    # ONE batched write instead of one API call per row, to avoid hitting Google's
+    # per-minute write quota on servers with many members.
+    result_tab = SHEET_DRY_RUN_PREVIEW if dry else SHEET_STATUS_OVERVIEW
     try:
         header = [
             "Discord ID", "Discord Username", "Cycle Start Date", "Cycle Start Volume",
@@ -470,12 +494,25 @@ async def run_kick_check(triggered_by: str = "scheduled", dry_run=None):
             if r[8] in ("OK", "Not due yet", "Free pass"):
                 start = parse_date(str(r[2]))
                 if start:
-                    nd = str(start + relativedelta(months=1))
+                    nd = str(add_months(start, 1, anchor_days.get(r[0], start.day)))
             with_due.append(list(r) + [nd])
-        status_ws.clear()
-        status_ws.update([header] + with_due, value_input_option="USER_ENTERED")
+        if dry:
+            try:
+                preview_ws = sh.worksheet(SHEET_DRY_RUN_PREVIEW)
+            except gspread.WorksheetNotFound:
+                preview_ws = sh.add_worksheet(
+                    title=SHEET_DRY_RUN_PREVIEW, rows=len(with_due) + 1, cols=len(header)
+                )
+            preview_ws.clear()
+            # Google refuses writes past the last row, so fit the tab to today's list.
+            preview_ws.resize(rows=len(with_due) + 1, cols=len(header))
+            # RAW keeps long Discord IDs as text in this unformatted tab.
+            preview_ws.update([header] + with_due, value_input_option="RAW")
+        else:
+            status_ws.clear()
+            status_ws.update([header] + with_due, value_input_option="USER_ENTERED")
     except Exception as e:
-        results["errors"].append(f"Failed to update Status Overview: {e}")
+        results["errors"].append(f"Failed to update {result_tab}: {e}")
 
     # Append-only audit trail (optional tab "Run History"): one row per member per
     # run, never overwritten, so a disputed result can be traced afterwards.
@@ -644,8 +681,9 @@ async def backfillroles(ctx, *, role_name: str = None):
 @bot.command(name="checkvolumes")
 @commands.has_permissions(manage_roles=True)
 async def checkvolumes(ctx, option: str = ""):
-    # "!checkvolumes dry" (or "preview") = preview only for this run: nobody's role is
-    # changed, whatever DRY_RUN says in .env. Plain "!checkvolumes" follows .env.
+    # "!checkvolumes dry" (or "preview") = preview only for this run: no role and no
+    # stored cycle is changed, whatever DRY_RUN says in .env. Plain "!checkvolumes"
+    # follows .env.
     preview = option.strip().lower() in ("dry", "preview")
     is_dry = preview or DRY_RUN
     await ctx.send(f"Running volume check now... ({'DRY RUN' if is_dry else 'LIVE'})")
@@ -659,6 +697,138 @@ async def checkvolumes(ctx, option: str = ""):
         f"Not due: {len(results['not_due'])}, Not found: {len(results['skipped_not_found'])}, "
         f"Errors: {len(results['errors'])}"
     )
+    if is_dry:
+        await ctx.send(
+            f"This was only a test. See the '{SHEET_DRY_RUN_PREVIEW}' tab for the results. "
+            "No roles or cycles were changed."
+        )
+
+
+# Statuses in Status Overview that carry a usable stored cycle. Must stay the same
+# as the list inside run_kick_check.
+STORED_CYCLE_STATUSES = (
+    "OK", "Not due yet", "ANOMALY - volume decreased, check CSV data",
+    "Demoted", "Already demoted", "Would demote (dry run)", "Free pass",
+    "Error - check this user_id in Monthly Raw Paste",
+)
+UPCOMING_DEFAULT_DAYS = 7
+UPCOMING_MAX_DAYS = 60
+
+
+def read_upcoming_data():
+    """Read (never write) the two tabs that !upcoming needs."""
+    sh = get_client().open(SHEET_NAME)
+    return (
+        read_records_lenient(sh.worksheet(SHEET_MEMBER_MAPPING)),
+        read_records_lenient(sh.worksheet(SHEET_STATUS_OVERVIEW)),
+    )
+
+
+def find_upcoming(mapping_records, status_records, has_elite, today, days):
+    """Work out who is due, using the same cycle rules as run_kick_check.
+    has_elite(discord_id) says whether that person holds the Elite role now.
+    Returns (due, problems); due is a sorted list of (due date, name, note)."""
+    stored = {}
+    for row in status_records:
+        did = str(row.get("Discord ID", "")).strip()
+        status = str(row.get("Status", "")).strip()
+        start = parse_date(row.get("Cycle Start Date", ""))
+        if did and start and status in STORED_CYCLE_STATUSES:
+            stored[did] = (start, status)
+
+    due, problems = [], []
+    for row in mapping_records:
+        did = str(row.get("Discord ID", "")).strip()
+        name = str(row.get("Discord Username", "")).strip() or did
+        exempt = str(row.get("Exempt (Y/N)", "")).strip().upper() == "Y"
+        if not did or exempt or not str(row.get("Broker user_id", "")).strip():
+            continue
+        if not has_elite(did):
+            continue
+
+        join_date = parse_date(row.get("Join Date", ""))
+        restart_raw = str(row.get("Restart Date", "")).strip()
+        restart_date = parse_date(restart_raw)
+        if join_date is None:
+            problems.append(f"{name}: Join Date is missing or not a valid date")
+            continue
+        if restart_raw and restart_date is None:
+            problems.append(f"{name}: Restart Date is not a valid date")
+            continue
+
+        start, status = stored.get(did, (join_date, ""))
+        note = ""
+        if restart_date is not None and start < restart_date:
+            start = restart_date
+        elif status in ("Demoted", "Already demoted"):
+            note = "has Elite again but no new Restart Date"
+
+        due_date = add_months(start, 1, anchor_day_for(start, max(join_date, restart_date or join_date)))
+        if due_date <= today + relativedelta(days=days):
+            due.append((due_date, name, note))
+    due.sort(key=lambda item: (item[0], item[1].lower()))
+    return due, problems
+
+
+def format_upcoming(due, problems, today, days):
+    """Turn the result into messages that fit Discord's 2000 character limit."""
+    def line(item):
+        due_date, name, note = item
+        text = f"- {due_date:%d-%m-%Y}: {discord.utils.escape_markdown(name)}"
+        return text + (f" ({note})" if note else "")
+
+    lines = [f"**Upcoming volume checks** (today is {today:%d-%m-%Y} UTC)"]
+    now_due = [line(i) for i in due if i[0] <= today]
+    later = [line(i) for i in due if i[0] > today]
+    if now_due:
+        lines += [f"**Due now: {len(now_due)}**"] + now_due
+    if later:
+        lines += [f"**Due in the next {days} day(s): {len(later)}**"] + later
+    if not due:
+        lines.append(f"Nobody is due now or in the next {days} day(s).")
+    if problems:
+        lines += ["**Fix these in Member Mapping:**"]
+        lines += [f"- {discord.utils.escape_markdown(p)}" for p in problems]
+    lines.append("This is only a list of dates. No roles were changed.")
+
+    messages, chunk = [], ""
+    for text in lines:
+        text = text[:500]
+        if len(chunk) + len(text) + 1 > 1900:
+            messages.append(chunk)
+            chunk = ""
+        chunk += text + "\n"
+    messages.append(chunk)
+    return messages
+
+
+@bot.command(name="upcoming")
+@commands.has_permissions(manage_roles=True)
+async def upcoming(ctx, days: str = str(UPCOMING_DEFAULT_DAYS)):
+    """Usage: !upcoming [days] - lists Elite members due for a check. Read-only."""
+    if not (days.isascii() and days.isdigit() and int(days) <= UPCOMING_MAX_DAYS):
+        await ctx.send(f"Usage: `!upcoming` or `!upcoming 14` (0 to {UPCOMING_MAX_DAYS} days)")
+        return
+
+    guild = bot.get_guild(GUILD_ID)
+    elite_role = discord.utils.get(guild.roles, name=ELITE_ROLE_NAME) if guild else None
+    if elite_role is None:
+        await ctx.send(f"Error: couldn't find the server or the role '{ELITE_ROLE_NAME}'. Check .env.")
+        return
+    try:
+        mapping_records, status_records = read_upcoming_data()
+    except Exception as e:
+        logger.exception("Failed to read sheet for !upcoming")
+        await ctx.send(f"Error: Sheet read failed: {e}")
+        return
+
+    elite_ids = {str(member.id) for member in elite_role.members}
+    today = datetime.now(timezone.utc).date()  # same clock as !checkvolumes
+    due, problems = find_upcoming(
+        mapping_records, status_records, elite_ids.__contains__, today, int(days)
+    )
+    for message in format_upcoming(due, problems, today, int(days)):
+        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.event
