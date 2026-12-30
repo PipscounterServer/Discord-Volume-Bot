@@ -716,34 +716,75 @@ UPCOMING_MAX_DAYS = 60
 
 
 def read_upcoming_data():
-    """Read (never write) the two tabs that !upcoming needs."""
+    """Read (never write) the four tabs that !upcoming needs."""
     sh = get_client().open(SHEET_NAME)
-    return (
-        read_records_lenient(sh.worksheet(SHEET_MEMBER_MAPPING)),
-        read_records_lenient(sh.worksheet(SHEET_STATUS_OVERVIEW)),
-    )
+    return [
+        read_records_lenient(sh.worksheet(name))
+        for name in (SHEET_MEMBER_MAPPING, SHEET_STATUS_OVERVIEW, SHEET_RAW_PASTE, SHEET_SETTINGS)
+    ]
 
 
-def find_upcoming(mapping_records, status_records, has_elite, today, days):
-    """Work out who is due, using the same cycle rules as run_kick_check.
+def read_plain_number(value):
+    """A number as typed in the sheet. Blank = 0. None if unreadable or written with a
+    comma (Google's reader would turn '0,62' into 62, so never guess)."""
+    text = str(value).strip()
+    if "," in text:
+        return None
+    try:
+        return float(text or 0)
+    except ValueError:
+        return None
+
+
+def format_lots(value):
+    """1.5 -> '1.5', 1.0 -> '1'. Keeps 4 decimals so 0.996 never looks like 1."""
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def read_upcoming_settings(settings_records):
+    """Returns (minimum lots, free pass start, free pass end), read as run_kick_check does."""
+    values = {str(r.get("Setting", "")).strip(): r.get("Value", "") for r in settings_records}
+    try:
+        min_lots = float(gspread.utils.numericise(values.get("Minimum Lots Per Month", 1)))
+    except (ValueError, TypeError):
+        min_lots = 1.0
+    free_start = parse_date(values.get("Free Pass Start", ""))
+    free_end = parse_date(values.get("Free Pass End", ""))
+    if not free_start or not free_end or free_start > free_end:
+        free_start = free_end = None
+    return min_lots, free_start, free_end
+
+
+def find_upcoming(mapping_records, status_records, raw_records, settings_records, has_elite, today, days):
+    """Work out who is due and their lots so far, using the same rules as run_kick_check.
     has_elite(discord_id) says whether that person holds the Elite role now.
-    Returns (due, problems); due is a sorted list of (due date, name, note)."""
+    Returns (due, problems). due is sorted by date; each item is a dict with due_date,
+    name, lots (None if the CSV can't be trusted for them), required and notes."""
+    min_lots, free_start, free_end = read_upcoming_settings(settings_records)
+
     stored = {}
     for row in status_records:
         did = str(row.get("Discord ID", "")).strip()
         status = str(row.get("Status", "")).strip()
         start = parse_date(row.get("Cycle Start Date", ""))
         if did and start and status in STORED_CYCLE_STATUSES:
-            stored[did] = (start, status)
+            stored[did] = (start, read_plain_number(row.get("Cycle Start Volume", "")), status)
+
+    volumes, duplicate_ids = {}, set()
+    for row in raw_records:
+        uid = str(row.get("user_id", "")).strip().lower()
+        if uid in volumes:
+            duplicate_ids.add(uid)
+        if uid:
+            volumes[uid] = read_plain_number(row.get("volume", ""))
 
     due, problems = [], []
     for row in mapping_records:
         did = str(row.get("Discord ID", "")).strip()
         name = str(row.get("Discord Username", "")).strip() or did
+        broker_id = str(row.get("Broker user_id", "")).strip().lower()
         exempt = str(row.get("Exempt (Y/N)", "")).strip().upper() == "Y"
-        if not did or exempt or not str(row.get("Broker user_id", "")).strip():
-            continue
-        if not has_elite(did):
+        if not did or exempt or not broker_id or not has_elite(did):
             continue
 
         join_date = parse_date(row.get("Join Date", ""))
@@ -752,34 +793,71 @@ def find_upcoming(mapping_records, status_records, has_elite, today, days):
         if join_date is None:
             problems.append(f"{name}: Join Date is missing or not a valid date")
             continue
+        try:
+            override = parse_lots(row.get("Min Lots Override", ""))
+        except ValueError:
+            problems.append(f"{name}: Min Lots Override is not a number")
+            continue
         if restart_raw and restart_date is None:
             problems.append(f"{name}: Restart Date is not a valid date")
             continue
 
-        start, status = stored.get(did, (join_date, ""))
-        note = ""
+        start, baseline, status = stored.get(did, (join_date, 0.0, ""))
+        volume = volumes.get(broker_id, 0.0)
+        notes = []
         if restart_date is not None and start < restart_date:
-            start = restart_date
+            # run_kick_check takes the baseline from the CSV used in the next live run
+            start, baseline = restart_date, volume
+            notes.append("restart: lots count from the next real check")
         elif status in ("Demoted", "Already demoted"):
-            note = "has Elite again but no new Restart Date"
+            notes.append("has Elite again but no new Restart Date")
 
         due_date = add_months(start, 1, anchor_day_for(start, max(join_date, restart_date or join_date)))
-        if due_date <= today + relativedelta(days=days):
-            due.append((due_date, name, note))
-    due.sort(key=lambda item: (item[0], item[1].lower()))
+        if due_date > today + relativedelta(days=days):
+            continue
+
+        lots = None
+        if broker_id in duplicate_ids:
+            notes.append("on more than one CSV row")
+        elif volume is None or baseline is None:
+            notes.append("lots not readable, use a dot like 0.62")
+        elif volume < baseline:
+            notes.append("CSV looks old or incomplete")
+        else:
+            lots = round(volume - baseline, 4)
+        if broker_id not in volumes:
+            notes.append("not in the CSV")
+        if free_start and free_start <= due_date <= free_end:
+            notes.append("free pass")
+        due.append({
+            "due_date": due_date, "name": name, "lots": lots,
+            "required": min_lots if override is None else override, "notes": notes,
+        })
+    due.sort(key=lambda item: (item["due_date"], item["name"].lower()))
     return due, problems
 
 
-def format_upcoming(due, problems, today, days):
+def latest_csv_trade(raw_records):
+    """Newest last_trade_activity in the pasted CSV: a hint of how fresh the lots are."""
+    dates = [parse_date(str(r.get("last_trade_activity", "")).strip()[:10]) for r in raw_records]
+    return max((d for d in dates if d), default=None)
+
+
+def format_upcoming(due, problems, today, days, latest_trade=None):
     """Turn the result into messages that fit Discord's 2000 character limit."""
     def line(item):
-        due_date, name, note = item
-        text = f"- {due_date:%d-%m-%Y}: {discord.utils.escape_markdown(name)}"
-        return text + (f" ({note})" if note else "")
+        text = f"- {item['due_date']:%d-%m-%Y}: {discord.utils.escape_markdown(item['name'])} - "
+        lots, required = item["lots"], item["required"]
+        if lots is None:
+            text += "**lots unknown**"
+        else:
+            text += f"{format_lots(lots)} / {format_lots(required)} lots"
+            text += " \u2705" if lots >= required else f", **needs {format_lots(required - lots)} more**"
+        return text + (f" ({'; '.join(item['notes'])})" if item["notes"] else "")
 
     lines = [f"**Upcoming volume checks** (today is {today:%d-%m-%Y} UTC)"]
-    now_due = [line(i) for i in due if i[0] <= today]
-    later = [line(i) for i in due if i[0] > today]
+    now_due = [line(i) for i in due if i["due_date"] <= today]
+    later = [line(i) for i in due if i["due_date"] > today]
     if now_due:
         lines += [f"**Due now: {len(now_due)}**"] + now_due
     if later:
@@ -789,7 +867,10 @@ def format_upcoming(due, problems, today, days):
     if problems:
         lines += ["**Fix these in Member Mapping:**"]
         lines += [f"- {discord.utils.escape_markdown(p)}" for p in problems]
-    lines.append("This is only a list of dates. No roles were changed.")
+    if due:
+        fresh = f" (newest trade in it: {latest_trade:%d-%m-%Y})" if latest_trade else ""
+        lines.append(f"Lots come from the last CSV pasted in the sheet{fresh}. Compare with the broker report.")
+    lines.append("This is only a list. No roles were changed.")
 
     messages, chunk = [], ""
     for text in lines:
@@ -805,7 +886,7 @@ def format_upcoming(due, problems, today, days):
 @bot.command(name="upcoming")
 @commands.has_permissions(manage_roles=True)
 async def upcoming(ctx, days: str = str(UPCOMING_DEFAULT_DAYS)):
-    """Usage: !upcoming [days] - lists Elite members due for a check. Read-only."""
+    """Usage: !upcoming [days] - lists Elite members due for a check and their lots so far. Read-only."""
     if not (days.isascii() and days.isdigit() and int(days) <= UPCOMING_MAX_DAYS):
         await ctx.send(f"Usage: `!upcoming` or `!upcoming 14` (0 to {UPCOMING_MAX_DAYS} days)")
         return
@@ -816,7 +897,7 @@ async def upcoming(ctx, days: str = str(UPCOMING_DEFAULT_DAYS)):
         await ctx.send(f"Error: couldn't find the server or the role '{ELITE_ROLE_NAME}'. Check .env.")
         return
     try:
-        mapping_records, status_records = read_upcoming_data()
+        mapping, status, raw, settings = read_upcoming_data()
     except Exception as e:
         logger.exception("Failed to read sheet for !upcoming")
         await ctx.send(f"Error: Sheet read failed: {e}")
@@ -825,9 +906,9 @@ async def upcoming(ctx, days: str = str(UPCOMING_DEFAULT_DAYS)):
     elite_ids = {str(member.id) for member in elite_role.members}
     today = datetime.now(timezone.utc).date()  # same clock as !checkvolumes
     due, problems = find_upcoming(
-        mapping_records, status_records, elite_ids.__contains__, today, int(days)
+        mapping, status, raw, settings, elite_ids.__contains__, today, int(days)
     )
-    for message in format_upcoming(due, problems, today, int(days)):
+    for message in format_upcoming(due, problems, today, int(days), latest_csv_trade(raw)):
         await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
